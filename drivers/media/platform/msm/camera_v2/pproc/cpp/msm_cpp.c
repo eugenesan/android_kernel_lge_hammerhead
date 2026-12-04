@@ -16,9 +16,14 @@
 #include <linux/delay.h>
 #include <linux/clk.h>
 #include <linux/firmware.h>
+#include <linux/fs.h>
+#include <linux/fcntl.h>
+#include <linux/vmalloc.h>
 #include <linux/io.h>
 #include <linux/of.h>
 #include <linux/module.h>
+#include <linux/cred.h>
+#include <linux/init_task.h>
 #include <linux/regulator/consumer.h>
 #include <linux/ion.h>
 #include <linux/proc_fs.h>
@@ -81,7 +86,7 @@ static int del_timer_idx;
 static int set_timer_idx;
 
 /* dump the frame command before writing to the hardware */
-#define  MSM_CPP_DUMP_FRM_CMD 1
+#define  MSM_CPP_DUMP_FRM_CMD 0
 
 #if CONFIG_MSM_CPP_DBG
 #define CPP_DBG(fmt, args...) pr_err(fmt, ##args)
@@ -763,6 +768,71 @@ static void cpp_release_hardware(struct cpp_device *cpp_dev)
 	msm_isp_deinit_bandwidth_mgr(ISP_CPP);
 }
 
+/*
+ * cpp_read_fw_file - read the camera's firmware blob from /lib/firmware
+ * @name: the file name (a path is accepted; only the base name is used)
+ *
+ * request_firmware() asks the user space helper for the blob, and the
+ * helper answers it from the device tree firmware region.  Under a
+ * recovery ramdisk there is no such region, so the blob that *is* in
+ * /lib/firmware is not found, and the CPP never starts ("Invalid frame
+ * message", and no frame ever arrives).  So read the file here.
+ */
+#define CPP_FW_MAX_SIZE	(64 * 1024)
+
+static void *cpp_read_fw_file(const char *name, size_t *size)
+{
+	struct file *filp;
+	const char *base;
+	char path[80];
+	void *buf;
+	loff_t pos = 0;
+	ssize_t got;
+
+	base = strrchr(name, '/');
+	base = base ? base + 1 : name;
+	if (!base || !*base)
+		return NULL;
+
+	snprintf(path, sizeof(path), "/lib/firmware/%s", base);
+
+	filp = filp_open(path, O_RDONLY, 0);
+	if (IS_ERR(filp)) {
+		pr_err("%s: cannot open %s (%ld)\n", __func__, path,
+			(long)PTR_ERR(filp));
+		return NULL;
+	}
+
+	/* the size: the blob is 16 KB, so give it room for the whole
+	 * thing (a page would truncate it) */
+	buf = vmalloc(CPP_FW_MAX_SIZE);
+	if (!buf) {
+		filp_close(filp, NULL);
+		return NULL;
+	}
+
+	while (pos < CPP_FW_MAX_SIZE) {
+		got = kernel_read(filp, pos, (char *)buf + pos,
+				  CPP_FW_MAX_SIZE - pos);
+		if (got <= 0)
+			break;
+		pos += got;
+	}
+	filp_close(filp, NULL);
+
+	if (!pos) {
+		vfree(buf);
+		return NULL;
+	}
+
+	*size = pos;
+	/* %u, not %zu: the kernel's vsnprintf does not know %zu and
+	 * reads the number as a string pointer (which faults). */
+	pr_err("%s: read %s (%u bytes) from %s\n", __func__, base,
+		(unsigned int)pos, path);
+	return buf;
+}
+
 static void cpp_load_fw(struct cpp_device *cpp_dev, char *fw_name_bin)
 {
 	uint32_t i;
@@ -770,6 +840,8 @@ static void cpp_load_fw(struct cpp_device *cpp_dev, char *fw_name_bin)
 	int32_t rc = -EFAULT;
 	const struct firmware *fw = NULL;
 	struct device *dev = &cpp_dev->pdev->dev;
+	void *own_buf = NULL;
+	size_t fw_size = 0;
 
 	msm_camera_io_w(0x1, cpp_dev->base + MSM_CPP_MICRO_CLKEN_CTL);
 	msm_camera_io_w(0x1, cpp_dev->base +
@@ -784,8 +856,31 @@ static void cpp_load_fw(struct cpp_device *cpp_dev, char *fw_name_bin)
 				"Fail to loc blob %s from dev %pK, Error: %d\n",
 				fw_name_bin, dev, rc);
 		}
-		if (NULL != fw)
+		/* The blob has to be there: the code below dereferences fw
+		 * unconditionally, so a failed request_firmware() used to
+		 * oops the kernel here (the CALL_TRACE was
+		 * msm_camera_io_w+0x0, i.e. the NULL read of fw->size). */
+		if (fw == NULL) {
+			/* request_firmware() hands the request to the user
+			 * space helper, and the helper is not always
+			 * able to answer it: the recovery's ueventd
+			 * only knows the device tree firmware region,
+			 * so under a recovery ramdisk the blob in
+			 * /lib/firmware is not found at all.  Read it
+			 * here instead -- the file is right there. */
+			size_t own_size = 0;
+
+			own_buf = cpp_read_fw_file(fw_name_bin, &own_size);
+			if (own_buf == NULL) {
+				dev_err(dev, "no firmware, giving up\n");
+				return;
+			}
+			ptr_bin = (uint32_t *)own_buf;
+			fw_size = own_size;
+		} else {
 			ptr_bin = (uint32_t *)fw->data;
+			fw_size = fw->size;
+		}
 
 		msm_camera_io_w(0x1, cpp_dev->base +
 					 MSM_CPP_MICRO_BOOT_START);
@@ -795,17 +890,19 @@ static void cpp_load_fw(struct cpp_device *cpp_dev, char *fw_name_bin)
 
 		/*Start firmware loading*/
 		msm_cpp_write(MSM_CPP_CMD_FW_LOAD, cpp_dev->base);
-		msm_cpp_write(fw->size, cpp_dev->base);
+		msm_cpp_write(fw_size, cpp_dev->base);
 		msm_cpp_write(MSM_CPP_START_ADDRESS, cpp_dev->base);
 
 		if (ptr_bin) {
-			for (i = 0; i < fw->size/4; i++) {
+			for (i = 0; i < fw_size/4; i++) {
 				msm_cpp_write(*ptr_bin, cpp_dev->base);
 				ptr_bin++;
 			}
 		}
 		if (fw)
 			release_firmware(fw);
+		else
+			vfree(own_buf);
 		msm_cpp_poll(cpp_dev->base, MSM_CPP_MSG_ID_OK);
 		msm_cpp_poll(cpp_dev->base, MSM_CPP_MSG_ID_CMD);
 	}
@@ -977,6 +1074,16 @@ static int msm_cpp_notify_frame_done(struct cpp_device *cpp_dev)
 	if (queue->len > 0) {
 		frame_qcmd = msm_dequeue(queue, list_frame);
 		processed_frame = frame_qcmd->command;
+		if (processed_frame->frame_id % 50 == 0) {
+			static int done_n;
+
+			/* The frame id is not always set, so count. */
+			if ((++done_n % 100) == 0)
+				pr_info("%s: frame %d in %u out %u\n",
+					__func__, processed_frame->frame_id,
+					processed_frame->input_buffer_info.index,
+					processed_frame->output_buffer_info[0].index);
+		}
 		do_gettimeofday(&(processed_frame->out_time));
 		kfree(frame_qcmd);
 		event_qcmd = kzalloc(sizeof(struct msm_queue_cmd), GFP_ATOMIC);
@@ -1055,14 +1162,27 @@ static int msm_cpp_dump_frame_cmd(uint32_t *cmd, int32_t len)
 
 void msm_cpp_do_timeout_work(struct work_struct *work)
 {
-	int ret;
-	uint32_t i = 0;
 	struct msm_cpp_frame_info_t *this_frame =
 		cpp_timers[del_timer_idx].data.processed_frame;
 	struct msm_cpp_frame_info_t *second_frame = NULL;
+	/* The device whose timer expired.  The index juggling below moves
+	 * del_timer_idx, and reading cpp_dev from the (then different)
+	 * slot afterwards reloads the firmware on a device that may
+	 * never have been initialised -- a NULL base, and an oops. */
+	struct cpp_device *expired_dev = cpp_timers[del_timer_idx].data.cpp_dev;
 
 	pr_err("cpp_timer_callback called idx:%d. (jiffies=%lu)\n",
 		del_timer_idx, jiffies);
+	/* A stream pause can leave a CPP timer armed after its frame was
+	 * consumed.  Without this guard the NULL processed_frame below
+	 * panics the kernel. */
+	if (!this_frame) {
+		pr_err("[REI] cpp timeout with no frame idx=%d\n", del_timer_idx);
+		cpp_timers[del_timer_idx].used = 0;
+		cpp_timers[del_timer_idx].data.processed_frame = NULL;
+		del_timer_idx = 1 - del_timer_idx;
+		return;
+	}
 	pr_err("fatal: cpp_timer expired for identity=0x%x, frame_id=%03d",
 		this_frame->identity, this_frame->frame_id);
 	cpp_timers[del_timer_idx].used = 0;
@@ -1078,64 +1198,30 @@ void msm_cpp_do_timeout_work(struct work_struct *work)
 		del_timer_idx = 1 - del_timer_idx;
 	}
 
-	disable_irq(cpp_timers[del_timer_idx].data.cpp_dev->irq->start);
-	pr_err("Reloading firmware\n");
-	cpp_load_fw(cpp_timers[del_timer_idx].data.cpp_dev, NULL);
-	pr_err("Firmware loading done\n");
-	enable_irq(cpp_timers[del_timer_idx].data.cpp_dev->irq->start);
-	msm_camera_io_w_mb(0x8, cpp_timers[del_timer_idx].data.cpp_dev->base +
-		MSM_CPP_MICRO_IRQGEN_MASK);
-	msm_camera_io_w_mb(0xFFFF,
-		cpp_timers[del_timer_idx].data.cpp_dev->base +
-		MSM_CPP_MICRO_IRQGEN_CLR);
-
-	cpp_timers[set_timer_idx].data.processed_frame = this_frame;
-	cpp_timers[set_timer_idx].used = 1;
-	pr_err("ReInstalling cpp_timer %d\n", set_timer_idx);
-	setup_timer(&cpp_timers[set_timer_idx].cpp_timer, cpp_timer_callback,
-		(unsigned long)&cpp_timers[0]);
-	pr_err("Starting timer to fire in %d ms. (jiffies=%lu)\n",
-		CPP_CMD_TIMEOUT_MS, jiffies);
-	ret = mod_timer(&cpp_timers[set_timer_idx].cpp_timer,
-		jiffies + msecs_to_jiffies(CPP_CMD_TIMEOUT_MS));
-	if (ret)
-		pr_err("error in mod_timer\n");
-
-	set_timer_idx = 1 - set_timer_idx;
-	pr_err("Rescheduling for identity=0x%x, frame_id=%03d",
-		this_frame->identity, this_frame->frame_id);
-	msm_cpp_write(0x6, cpp_timers[set_timer_idx].data.cpp_dev->base);
-	msm_cpp_dump_frame_cmd(this_frame->cpp_cmd_msg,
-		this_frame->msg_len);
-	for (i = 0; i < this_frame->msg_len; i++)
-		msm_cpp_write(this_frame->cpp_cmd_msg[i],
-			cpp_timers[set_timer_idx].data.cpp_dev->base);
-
-
-	if (second_frame != NULL) {
-		cpp_timers[set_timer_idx].data.processed_frame = second_frame;
-		cpp_timers[set_timer_idx].used = 1;
-		pr_err("ReInstalling cpp_timer %d\n", set_timer_idx);
-		setup_timer(&cpp_timers[set_timer_idx].cpp_timer,
-			cpp_timer_callback, (unsigned long)&cpp_timers[0]);
-		pr_err("Starting timer to fire in %d ms. (jiffies=%lu)\n",
-			CPP_CMD_TIMEOUT_MS, jiffies);
-		ret = mod_timer(&cpp_timers[set_timer_idx].cpp_timer,
-			jiffies + msecs_to_jiffies(CPP_CMD_TIMEOUT_MS));
-		if (ret)
-			pr_err("error in mod_timer\n");
-
-		set_timer_idx = 1 - set_timer_idx;
-		pr_err("Rescheduling for identity=0x%x, frame_id=%03d",
-			second_frame->identity, second_frame->frame_id);
-		msm_cpp_write(0x6,
-			cpp_timers[set_timer_idx].data.cpp_dev->base);
-		msm_cpp_dump_frame_cmd(second_frame->cpp_cmd_msg,
-			second_frame->msg_len);
-		for (i = 0; i < second_frame->msg_len; i++)
-			msm_cpp_write(second_frame->cpp_cmd_msg[i],
-				cpp_timers[set_timer_idx].data.cpp_dev->base);
+	if (expired_dev == NULL || expired_dev->base == NULL) {
+		/* Nothing to reload: the node is gone. */
+		pr_err("no CPP device to reload the firmware into\n");
+		return;
 	}
+
+	/* The vendor recovers from an expired frame by reloading the
+	 * firmware into the CPP and starting again.  That path writes
+	 * to the CPP's registers from a workqueue, and on this device
+	 * the write aborts (the region is not accessible from there),
+	 * which takes the whole kernel down.  The frame is already
+	 * lost by then, so the reload buys nothing here: log it and
+	 * leave the hardware alone. */
+	pr_err("the frame timed out; dropping it (no hardware reload)\n");
+	/*
+	 * The vendor reload/resend path writes to the CPP from this workqueue.
+	 * On this device that write is not accessible from the workqueue and
+	 * takes the whole kernel down (the panic lands in
+	 * msm_isp_process_stats_irq).  The frame is already lost, so do not
+	 * touch the hardware and do not re-arm the timer.  A timed-out frame
+	 * now stalls that frame instead of resetting the device.
+	 */
+	(void)second_frame;
+	return;
 }
 
 void cpp_timer_callback(unsigned long data)
@@ -1199,6 +1285,65 @@ static int msm_cpp_flush_frames(struct cpp_device *cpp_dev)
 {
 	return 0;
 }
+/* Per-frame CPP configuration capture.
+ *
+ * The camera HAL sends one msm_cpp_frame_info_t per frame.  Dumping the
+ * struct (input/output buffer info, identity, strip count) together with
+ * the command words lets userspace reproduce the HAL's sequence exactly
+ * instead of guessing which capture buffer the CPP must read.
+ *
+ * Files land in /data/local/tmp, which adb shell can read, so no root is
+ * needed to collect them.  The number written is capped by
+ * cpp_dump_frames (module parameter, default 0; the RE dumps are
+ * opt-in now and must stay off in a delivered kernel).
+ */
+static int cpp_dump_frames = 0;
+module_param(cpp_dump_frames, int, 0644);
+MODULE_PARM_DESC(cpp_dump_frames, "number of CPP frame configs to dump");
+
+static void cpp_dump_frame(const struct msm_cpp_frame_info_t *u,
+			   const uint32_t *msg)
+{
+	static u32 idx;
+	char path[80];
+	struct file *f;
+	loff_t pos = 0;
+	const struct cred *old;
+	int w;
+
+	if (cpp_dump_frames <= 0 || idx >= (u32)cpp_dump_frames)
+		return;
+
+	snprintf(path, sizeof(path), "/data/local/tmp/cpp_frm_%03u.bin", idx);
+	old = override_creds(&init_cred);
+	f = filp_open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+	if (IS_ERR(f)) {
+		pr_err("cpp: dump open %s: %ld\n", path, PTR_ERR(f));
+		revert_creds(old);
+		return;
+	}
+	/* The buffers are kernel memory, so the file layer must not treat
+	 * them as user addresses. */
+	{
+		mm_segment_t old_fs = get_fs();
+		set_fs(KERNEL_DS);
+		w = vfs_write(f, (const char *)u, sizeof(*u), &pos);
+		if (w == sizeof(*u) && msg && u->msg_len)
+			w = vfs_write(f, (const char *)msg,
+				      sizeof(uint32_t) * u->msg_len, &pos);
+		set_fs(old_fs);
+	}
+	filp_close(f, NULL);
+	revert_creds(old);
+
+	pr_info("cpp: dump %s in=%u fd=%d native=%u out0=%u out1=%u id=0x%x strips=%u words=%u\n",
+		path, u->input_buffer_info.index, u->input_buffer_info.fd,
+		u->input_buffer_info.native_buff, u->output_buffer_info[0].index,
+		u->output_buffer_info[1].index, u->identity, u->num_strips,
+		u->msg_len);
+	idx++;
+}
+
 
 static int msm_cpp_cfg(struct cpp_device *cpp_dev,
 	struct msm_camera_v4l2_ioctl_t *ioctl_ptr)
@@ -1260,6 +1405,15 @@ static int msm_cpp_cfg(struct cpp_device *cpp_dev,
 		goto ERROR2;
 	}
 
+	{
+		struct msm_cpp_frame_info_t *snap =
+			kmemdup(new_frame, sizeof(*new_frame), GFP_KERNEL);
+		if (snap) {
+			cpp_dump_frame(snap, cpp_frame_msg);
+			kfree(snap);
+		}
+	}
+
 	new_frame->cpp_cmd_msg = cpp_frame_msg;
 	if (cpp_frame_msg == NULL ||
 		(new_frame->msg_len < MSM_CPP_MIN_FRAME_LENGTH)) {
@@ -1276,6 +1430,35 @@ static int msm_cpp_cfg(struct cpp_device *cpp_dev,
 		pr_err("Invalid frame message,num_strips %d is large\n",
 			new_frame->num_strips);
 		return -EINVAL;
+	}
+	/*
+	 * Read the frame the ISP has just written, not the buffer
+	 * userspace asked for.  Userspace cannot know which one it is:
+	 * the ISP and the CPP take their buffers from the same pool, so
+	 * the order userspace sees is not the order the ISP used.  A
+	 * wrong guess reads a buffer that holds nothing -- the blank
+	 * frame that blinks in the preview -- and takes seconds to come
+	 * back into step.
+	 */
+	{
+		extern int msm_isp_last_divert_idx;
+		extern uint32_t msm_isp_last_divert_session;
+		extern uint32_t msm_isp_last_divert_stream;
+
+		if (msm_isp_last_divert_idx >= 0 &&
+		    msm_isp_last_divert_session ==
+			((new_frame->identity >> 16) & 0xFFFF) &&
+		    msm_isp_last_divert_stream ==
+			(new_frame->identity & 0xFFFF)) {
+			if (new_frame->input_buffer_info.index !=
+			    (uint32_t)msm_isp_last_divert_idx)
+				pr_debug("%s: input %u -> the ISP's %d\n",
+					 __func__,
+					 new_frame->input_buffer_info.index,
+					 msm_isp_last_divert_idx);
+			new_frame->input_buffer_info.index =
+				(uint32_t)msm_isp_last_divert_idx;
+		}
 	}
 	in_phyaddr = msm_cpp_fetch_buffer_info(cpp_dev,
 		&new_frame->input_buffer_info,
@@ -1294,7 +1477,9 @@ static int msm_cpp_cfg(struct cpp_device *cpp_dev,
 		&buff_mgr_info);
 	if (rc < 0) {
 		rc = -EAGAIN;
-		pr_debug("error getting buffer rc:%d\n", rc);
+		pr_err("error getting buffer rc:%d (session %d stream %d, input buf %d)\n",
+			rc, buff_mgr_info.session_id, buff_mgr_info.stream_id,
+			new_frame->input_buffer_info.index);
 		goto ERROR2;
 	}
 	new_frame->output_buffer_info[0].index = buff_mgr_info.index;
@@ -1610,6 +1795,13 @@ long msm_cpp_subdev_ioctl(struct v4l2_subdev *sd,
 		struct msm_queue_cmd *event_qcmd;
 		struct msm_cpp_frame_info_t *process_frame;
 		event_qcmd = msm_dequeue(queue, list_eventdata);
+		/* The queue is drained from userspace and may be empty;
+		 * dereferencing the dequeue result without this check
+		 * faults the kernel. */
+		if (!event_qcmd) {
+			rc = -ENODATA;
+			break;
+		}
 		process_frame = event_qcmd->command;
 		CPP_DBG("fid %d\n", process_frame->frame_id);
 		if (copy_to_user((void __user *)ioctl_ptr->ioctl_ptr,
