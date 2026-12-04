@@ -13,6 +13,9 @@
 #define pr_fmt(fmt) "%s:%d " fmt, __func__, __LINE__
 
 #include <linux/module.h>
+#include <linux/kernel.h>
+#include <linux/cred.h>
+#include <linux/init_task.h>
 #include <linux/ratelimit.h>
 #include "msm_sd.h"
 #include "msm_actuator.h"
@@ -95,7 +98,9 @@ static void msm_actuator_parse_i2c_params(struct msm_actuator_ctrl_t *a_ctrl,
 						i2c_byte1, i2c_byte2);
 					if (a_ctrl->i2c_tbl_index >
 						a_ctrl->total_steps) {
-						pr_err("failed:i2c table index out of bound\n");
+						pr_err_ratelimited("failed:i2c table index %u > steps %u\n",
+							a_ctrl->i2c_tbl_index,
+							a_ctrl->total_steps);
 						break;
 					}
 					i2c_tbl[a_ctrl->i2c_tbl_index].
@@ -477,6 +482,15 @@ static int32_t msm_actuator_init(struct msm_actuator_ctrl_t *a_ctrl,
 		return -EFAULT;
 	}
 
+	pr_err("actuator init: steps=%u region=%u regs=%u data=%u code=%d addr=0x%x at=%u dt=%u\n",
+	       set_info->af_tuning_params.total_steps,
+	       set_info->af_tuning_params.region_size,
+	       set_info->actuator_params.reg_tbl_size,
+	       set_info->actuator_params.data_size,
+	       set_info->af_tuning_params.initial_code,
+	       set_info->actuator_params.i2c_addr,
+	       set_info->actuator_params.i2c_addr_type,
+	       set_info->actuator_params.i2c_data_type);
 	a_ctrl->region_size = set_info->af_tuning_params.region_size;
 	a_ctrl->pwd_step = set_info->af_tuning_params.pwd_step;
 	a_ctrl->total_steps = set_info->af_tuning_params.total_steps;
@@ -688,7 +702,7 @@ static int msm_actuator_close(struct v4l2_subdev *sd,
 		rc = a_ctrl->i2c_client.i2c_func_tbl->i2c_util(
 			&a_ctrl->i2c_client, MSM_CCI_RELEASE);
 		if (rc < 0)
-			pr_err_ratelimited("cci_init failed\n");
+			CDBG("cci already released on close\n");
 	}
 	kfree(a_ctrl->i2c_reg_tbl);
 	a_ctrl->i2c_reg_tbl = NULL;

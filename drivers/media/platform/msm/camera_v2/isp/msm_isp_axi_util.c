@@ -14,6 +14,18 @@
 #include "msm_isp_util.h"
 #include "msm_isp_axi_util.h"
 
+/*
+ * The buffer the ISP has just written and handed to the CPP, so that
+ * the CPP driver can be pointed at the frame that exists instead of at
+ * the one userspace guessed.  Read in msm_cpp.c.
+ */
+int msm_isp_last_divert_idx = -1;
+uint32_t msm_isp_last_divert_session;
+uint32_t msm_isp_last_divert_stream;
+EXPORT_SYMBOL(msm_isp_last_divert_idx);
+EXPORT_SYMBOL(msm_isp_last_divert_session);
+EXPORT_SYMBOL(msm_isp_last_divert_stream);
+
 #define SRC_TO_INTF(src) \
 	((src < RDI_INTF_0) ? VFE_PIX_0 : \
 	(VFE_RAW_0 + src - RDI_INTF_0))
@@ -148,6 +160,7 @@ int msm_isp_validate_axi_request(struct msm_vfe_axi_shared_data *axi_data,
 	stream_info->output_format = stream_cfg_cmd->output_format;
 	stream_info->stream_src = stream_cfg_cmd->stream_src;
 	stream_info->frame_based = stream_cfg_cmd->frame_base;
+	stream_info->y_only = stream_cfg_cmd->y_only;
 	return 0;
 }
 
@@ -250,8 +263,11 @@ void msm_isp_axi_reserve_comp_mask(
 {
 	int i;
 	uint8_t comp_mask = 0;
-	for (i = 0; i < stream_info->num_planes; i++)
+	for (i = 0; i < stream_info->num_planes; i++) {
+		if (stream_info->y_only && i > 0)
+			continue;
 		comp_mask |= 1 << stream_info->wm[i];
+	}
 
 	for (i = 0; i < axi_data->hw_info->num_comp_mask; i++) {
 		if (!axi_data->composite_info[i].stream_handle) {
@@ -702,8 +718,9 @@ static void msm_isp_get_done_buf(struct vfe_device *vfe_dev,
 	struct msm_isp_buffer **done_buf)
 {
 	uint32_t pingpong_bit = 0, i;
+	int planes = stream_info->y_only ? 1 : stream_info->num_planes;
 	pingpong_bit = (~(pingpong_status >> stream_info->wm[0]) & 0x1);
-	for (i = 0; i < stream_info->num_planes; i++) {
+	for (i = 0; i < planes; i++) {
 		if (pingpong_bit !=
 			(~(pingpong_status >> stream_info->wm[i]) & 0x1)) {
 			pr_warn("%s: Write master ping pong mismatch. Status: 0x%x\n",
@@ -782,6 +799,85 @@ static void msm_isp_process_frame_drop(struct vfe_device *vfe_dev,
 	msm_isp_send_event(vfe_dev, ISP_EVENT_FRAME_DROP, &buf_event);
 }
 
+/*
+ * The buffer the ISP has just written is read by the CPP a few
+ * milliseconds later, so it cannot go back into the pool straight
+ * away: keep it until the next frame of the same stream is done, and
+ * release it then.
+ *
+ * Without this the buffer is not released at all.  This stack does
+ * not use the ISP's shared-buffer accounting -- the CPP has a buffer
+ * manager of its own, and nothing ever puts the ISP's buffer back --
+ * so every frame leaks one buffer.  The pool drains after a few
+ * frames, the ISP stops getting buffers, the frames stop and the
+ * stream stalls.
+ */
+/*
+ * How many frames a written buffer is kept out of the pool.
+ *
+ * The CPP is driven by userspace, which takes a copy of the frame,
+ * demosaics and downscales it: on this device that is over a hundred
+ * milliseconds, three or four ISP frames.  Holding the buffer for a
+ * single frame gave it back while the CPP was still reading it, and
+ * the picture blinked to a half-written frame every other frame.
+ */
+#define MSM_ISP_HOLD_FRAMES 2
+
+static int msm_isp_held_buf[MAX_NUM_STREAM][MSM_ISP_HOLD_FRAMES];
+static int msm_isp_held_next[MAX_NUM_STREAM];
+
+static void msm_isp_held_init(int stream_idx)
+{
+	int i;
+
+	for (i = 0; i < MSM_ISP_HOLD_FRAMES; i++)
+		msm_isp_held_buf[stream_idx][i] = -1;
+	msm_isp_held_next[stream_idx] = 0;
+}
+
+/* Give every held buffer back: the stream is going away. */
+static void msm_isp_release_held_buf(struct vfe_device *vfe_dev,
+	int stream_idx, struct msm_vfe_axi_stream *stream_info)
+{
+	int i;
+
+	for (i = 0; i < MSM_ISP_HOLD_FRAMES; i++) {
+		int held = msm_isp_held_buf[stream_idx][i];
+
+		if (held < 0)
+			continue;
+		msm_isp_held_buf[stream_idx][i] = -1;
+		vfe_dev->buf_mgr->ops->put_buf(vfe_dev->buf_mgr,
+			stream_info->bufq_handle, held);
+	}
+}
+
+/*
+ * Keep the buffer the ISP has just written for a while, and release
+ * the one written MSM_ISP_HOLD_FRAMES frames ago.
+ *
+ * The buffer must not go back into the pool straight away: the CPP,
+ * driven by userspace, reads it tens of milliseconds later.  It must
+ * not stay there for good either: nothing else in this stack ever
+ * gives the ISP's buffer back, so every frame would leak one and the
+ * pool would drain after a few frames -- the ISP would stop getting
+ * buffers, the frames would stop and the stream would stall.
+ */
+static void msm_isp_hold_buf(struct vfe_device *vfe_dev, int stream_idx,
+	struct msm_vfe_axi_stream *stream_info, int buf_idx)
+{
+	int slot = msm_isp_held_next[stream_idx];
+	int held = msm_isp_held_buf[stream_idx][slot];
+
+	if (held >= 0) {
+		msm_isp_held_buf[stream_idx][slot] = -1;
+		vfe_dev->buf_mgr->ops->put_buf(vfe_dev->buf_mgr,
+			stream_info->bufq_handle, held);
+	}
+	msm_isp_held_buf[stream_idx][slot] = buf_idx;
+	msm_isp_held_next[stream_idx] = (slot + 1) % MSM_ISP_HOLD_FRAMES;
+}
+
 static void msm_isp_process_done_buf(struct vfe_device *vfe_dev,
 	struct msm_vfe_axi_stream *stream_info, struct msm_isp_buffer *buf,
 	struct msm_isp_timestamp *ts)
@@ -789,8 +885,8 @@ static void msm_isp_process_done_buf(struct vfe_device *vfe_dev,
 	int rc;
 	struct msm_isp_event_data buf_event;
 	uint32_t stream_idx = HANDLE_TO_IDX(stream_info->stream_handle);
-	uint32_t buf_src;
 	uint32_t frame_id;
+	int buf_src;
 
 	if (stream_idx >= MAX_NUM_STREAM) {
 		pr_err("%s: Invalid stream_idx", __func__);
@@ -803,8 +899,32 @@ static void msm_isp_process_done_buf(struct vfe_device *vfe_dev,
 	if (buf && ts) {
 		rc = vfe_dev->buf_mgr->ops->get_buf_src(vfe_dev->buf_mgr,
 						buf->bufq_handle, &buf_src);
+		if ((frame_id % 50) == 0) {
+			static int done_n;
+
+			if ((++done_n % 20) == 0)
+				pr_info("%s: frame %u buf %d divert %d src %d\n",
+					__func__, frame_id, buf->buf_idx,
+					stream_info->buf_divert, buf_src);
+		}
 		if (stream_info->buf_divert && rc == 0 &&
 				buf_src != MSM_ISP_BUFFER_SRC_SCRATCH) {
+			/*
+			 * Remember which buffer this frame was written
+			 * into.  The CPP is told by userspace which
+			 * buffer to read, and userspace cannot know:
+			 * the ISP and the CPP take their buffers from
+			 * the same pool, so the order userspace sees is
+			 * not the order the ISP used.  When the guess
+			 * lands on a buffer that holds nothing the CPP
+			 * copies emptiness -- the blank frame that
+			 * blinks in the preview -- and the ring drifts
+			 * for seconds before it comes back into step.
+			 * The CPP driver reads this instead.
+			 */
+			msm_isp_last_divert_session = stream_info->session_id;
+			msm_isp_last_divert_stream = stream_info->stream_id;
+			msm_isp_last_divert_idx = buf->buf_idx;
 			rc = vfe_dev->buf_mgr->ops->buf_divert(vfe_dev->buf_mgr,
 				buf->bufq_handle, buf->buf_idx,
 				&ts->buf_time, frame_id);
@@ -826,10 +946,33 @@ static void msm_isp_process_done_buf(struct vfe_device *vfe_dev,
 					ISP_EVENT_BUF_DIVERT + stream_idx,
 					&buf_event);
 			}
+			/*
+			 * The frame is on its way to the CPP, which
+			 * reads the buffer we have just written.
+			 * Hold it until the next frame of this stream
+			 * is done -- by then the CPP has read it -- and
+			 * give it back then.
+			 */
+			msm_isp_hold_buf(vfe_dev, stream_idx,
+				stream_info, buf->buf_idx);
 		} else {
-			vfe_dev->buf_mgr->ops->buf_done(vfe_dev->buf_mgr,
+			rc = vfe_dev->buf_mgr->ops->buf_done(vfe_dev->buf_mgr,
 				buf->bufq_handle, buf->buf_idx,
 				&ts->buf_time, frame_id);
+			if (rc != 0) {
+				/*
+				 * The frame was not handed over: the
+				 * shared-buffer accounting wants a
+				 * second put, and in this stack
+				 * nothing ever gives one (the CPP has
+				 * a buffer manager of its own and
+				 * never touches the ISP's buffers).
+				 * Without this the buffer is lost and
+				 * the pool drains after a few frames.
+				 */
+				msm_isp_hold_buf(vfe_dev, stream_idx,
+					stream_info, buf->buf_idx);
+			}
 		}
 	}
 }
@@ -1086,6 +1229,9 @@ static int msm_isp_start_axi_stream(struct vfe_device *vfe_dev,
  		}
 		stream_info = &axi_data->stream_info[
 			HANDLE_TO_IDX(stream_cfg_cmd->stream_handle[i])];
+		/* No buffer is held over from a previous run. */
+		msm_isp_held_init(HANDLE_TO_IDX(
+			stream_cfg_cmd->stream_handle[i]));
 		src_state = axi_data->src_info[
 			SRC_TO_INTF(stream_info->stream_src)].active;
 
@@ -1148,6 +1294,10 @@ static int msm_isp_stop_axi_stream(struct vfe_device *vfe_dev,
 		stream_info = &axi_data->stream_info[
 		     HANDLE_TO_IDX(stream_cfg_cmd->stream_handle[i])];
 
+		/* Give the buffer held over from the last frame back. */
+		msm_isp_release_held_buf(vfe_dev,
+			HANDLE_TO_IDX(stream_cfg_cmd->stream_handle[i]),
+			stream_info);
 
 		stream_info->state = STOP_PENDING;
 		if (stream_info->stream_type == BURST_STREAM &&
@@ -1369,6 +1519,11 @@ void msm_isp_process_axi_irq(struct vfe_device *vfe_dev,
 			}
 		}
 		wm_mask &= ~(comp_info->stream_composite_mask);
+		if (stream_info->y_only) {
+			int plane;
+			for (plane = 1; plane < stream_info->num_planes; plane++)
+				wm_mask &= ~(1 << stream_info->wm[plane]);
+		}
 	}
 
 	for (i = 0; i < axi_data->hw_info->num_wm; i++) {

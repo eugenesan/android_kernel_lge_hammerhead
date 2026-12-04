@@ -462,10 +462,25 @@ static int msm_isp_send_hw_cmd(struct vfe_device *vfe_dev,
 	case VFE_READ_DMI_64BIT: {
 		if (reg_cfg_cmd->cmd_type == VFE_WRITE_DMI_64BIT ||
 			reg_cfg_cmd->cmd_type == VFE_READ_DMI_64BIT) {
-			if ((reg_cfg_cmd->u.dmi_info.hi_tbl_offset <=
-				reg_cfg_cmd->u.dmi_info.lo_tbl_offset) ||
-				(reg_cfg_cmd->u.dmi_info.hi_tbl_offset -
-				reg_cfg_cmd->u.dmi_info.lo_tbl_offset !=
+			/*
+			 * The camera2 HAL puts the *low* half of a 64-bit DMI
+			 * entry after the high half (lo = hi + 4), which is
+			 * the opposite of what this check insists on.  With
+			 * the check as it was, the vendor's own configuration
+			 * was rejected with EINVAL ("hi %d lo %d") and the
+			 * ISP never got its tables -- the camera could be
+			 * opened, configured and streamed, but no frame ever
+			 * came out of it.
+			 *
+			 * Accept either order.  (The table the HAL sends
+			 * here is all zeros, so which half is which does
+			 * not matter for it.)
+			 */
+			if ((reg_cfg_cmd->u.dmi_info.hi_tbl_offset !=
+				reg_cfg_cmd->u.dmi_info.lo_tbl_offset +
+				(sizeof(uint32_t))) &&
+			    (reg_cfg_cmd->u.dmi_info.lo_tbl_offset !=
+				reg_cfg_cmd->u.dmi_info.hi_tbl_offset +
 				(sizeof(uint32_t)))) {
 				pr_err("%s:%d hi %d lo %d\n",
 					__func__, __LINE__,
@@ -693,6 +708,32 @@ int msm_isp_proc_cmd(struct vfe_device *vfe_dev, void *arg)
 	for (i = 0; i < proc_cmd->num_cfg; i++)
 		msm_isp_send_hw_cmd(vfe_dev, &reg_cfg_cmd[i],
 			cfg_data, proc_cmd->cmd_len);
+
+	/* The vendor's VFE register program can re-enable the CBCR WM IRQ
+	 * after the stream was configured.  For a luma-only stream, restore
+	 * the composite mask/IRQ state after every upload so the half-height
+	 * CBCR WM cannot flood the tasklet queue. */
+	for (i = 0; i < MAX_NUM_STREAM; i++) {
+		struct msm_vfe_axi_stream *stream =
+			&vfe_dev->axi_data.stream_info[i];
+		if (stream->y_only &&
+		    (stream->state == STARTING || stream->state == ACTIVE)) {
+			uint32_t irq_mask1;
+			if (vfe_dev->hw_info->vfe_ops.axi_ops.cfg_comp_mask)
+				vfe_dev->hw_info->vfe_ops.axi_ops.cfg_comp_mask(
+					vfe_dev, stream);
+			/* The CAMIF status word on this path reports the
+			 * active width (0x660) continuously and its error IRQ
+			 * floods the tasklet queue.  SOF/EOF and the CAMIF
+			 * violation path are separate; mask only CAMIF error
+			 * bit 0 for the luma-only stream. */
+			irq_mask1 = msm_camera_io_r(
+				vfe_dev->vfe_base + 0x2C);
+			irq_mask1 &= ~1;
+			msm_camera_io_w(irq_mask1,
+				vfe_dev->vfe_base + 0x2C);
+		}
+	}
 
 	if (copy_to_user(proc_cmd->cfg_data,
 			cfg_data, proc_cmd->cmd_len)) {
@@ -1045,10 +1086,14 @@ int msm_isp_close_node(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
 	mutex_lock(&vfe_dev->realtime_mutex);
 	mutex_lock(&vfe_dev->core_mutex);
 	if (vfe_dev->vfe_open_cnt == 0) {
-		pr_err("%s: Invalid close\n", __func__);
+		/* A full camera quiesce releases the stream before the
+		 * process exits; the VFE node is then closed again by V4L2.
+		 * An already-closed VFE is a successful no-op, not a
+		 * failure, and must not be reported as an error. */
+		ISP_DBG("%s: already closed\n", __func__);
 		mutex_unlock(&vfe_dev->core_mutex);
 		mutex_unlock(&vfe_dev->realtime_mutex);
-		return -ENODEV;
+		return 0;
 	}
 
 	rc = vfe_dev->hw_info->vfe_ops.axi_ops.halt(vfe_dev);
