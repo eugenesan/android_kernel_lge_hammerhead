@@ -59,7 +59,7 @@ extern struct clock_init_data mpq8092_clock_init_data;
 int msm_clock_init(struct clock_init_data *data);
 int find_vdd_level(struct clk *clk, unsigned long rate);
 
-#ifdef CONFIG_DEBUG_FS
+#ifdef CONFIG_MSM_CLOCK_DEBUG
 int clock_debug_init(void);
 int clock_debug_register(struct clk_lookup *t, size_t s);
 void clock_debug_print_enabled(void);

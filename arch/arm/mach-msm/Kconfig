@@ -613,6 +613,15 @@ config ARCH_MSM7X27A
 config  MSM_VIC
 	bool
 
+config MSM_CLOCK_DEBUG
+	bool "MSM clock debugfs hierarchy"
+	depends on DEBUG_FS
+	default y
+	help
+	  Per-clock debugfs entries (rate/enable/parent/measure) under
+	  /sys/kernel/debug/clk/.  Developer inspection only; release
+	  kernels that never mount debugfs can compile it out.
+
 config MSM_RPM
 	bool "Resource Power Manager"
 	select MSM_MPM
