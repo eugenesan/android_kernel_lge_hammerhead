@@ -27,6 +27,8 @@
 #include <linux/smp.h>
 #include <linux/irqflags.h>
 #include <linux/reboot.h>
+#include <linux/fs.h>
+#include <asm/uaccess.h>
 
 #include <asm/cacheflush.h>
 #include <asm/barrier.h>
@@ -464,6 +466,39 @@ void __init wipe_main(void)
 	wipe_poweroff_pending = 1;
 }
 
+/* Zero the bootloader control block (misc partition, mmcblk0p15) so
+ * the next boot goes to the boot partition instead of re-entering
+ * recovery.  Without this, a "boot-recovery" BCB left by
+ * `adb reboot recovery` loops forever when the recovery payload
+ * plain-restarts on gate timeout (bare kern also clears it from
+ * userspace; this covers the wipe boot, which never reaches it). */
+static void wipe_clear_bcb(void)
+{
+	static const char zeros[2048];
+	struct file *f;
+	loff_t pos = 0;
+	mm_segment_t fs;
+	ssize_t w;
+
+	f = filp_open("/dev/mmcblk0p15", O_RDWR, 0);
+	if (IS_ERR(f)) {
+		pr_crit("wipe: cannot open misc partition for BCB clear: %ld\n",
+			PTR_ERR(f));
+		return;
+	}
+	fs = get_fs();
+	set_fs(KERNEL_DS);
+	w = vfs_write(f, zeros, sizeof(zeros), &pos);
+	set_fs(fs);
+	if (w == (ssize_t)sizeof(zeros)) {
+		vfs_fsync(f, 0);
+		pr_crit("wipe: cleared bootloader control block\n");
+	} else {
+		pr_crit("wipe: BCB clear write failed: %d\n", (int)w);
+	}
+	filp_close(f, 0);
+}
+
 void wipe_poweroff(void)
 {
 	if (!wipe_poweroff_pending)
@@ -472,6 +507,7 @@ void wipe_poweroff(void)
 #ifdef CONFIG_MEMORY_WIPE_ON_POWEROFF
 	if (wipe_from_marker)
 		krux_marker_write(0);
+	wipe_clear_bcb();
 #endif
 	pr_crit("wipe: powering off\n");
 	kernel_power_off();
