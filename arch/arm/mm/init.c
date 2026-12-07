@@ -29,6 +29,9 @@
 
 #ifdef CONFIG_MEMORY_WIPE
 extern void wipe_main(void);
+#ifdef CONFIG_MEMORY_WIPE_ON_POWEROFF
+extern void wipe_reserve_marker(void);
+#endif
 #endif
 #include <asm/prom.h>
 #include <asm/sections.h>
@@ -474,6 +477,9 @@ void __init arm_memblock_init(struct meminfo *mi, struct machine_desc *mdesc)
 	memblock_reserve(__pa(_sdata), _end - _sdata);
 #else
 	memblock_reserve(__pa(_stext), _end - _stext);
+#endif
+#ifdef CONFIG_MEMORY_WIPE_ON_POWEROFF
+	wipe_reserve_marker();
 #endif
 #ifdef CONFIG_BLK_DEV_INITRD
 	if (phys_initrd_size &&

@@ -114,6 +114,20 @@ void krux_wipe_reboot(void)
 	krux_marker_write(KRUX_MARKER_MAGIC);
 	kernel_restart("recovery");
 }
+
+/*
+ * Reserve the marker page before the allocator hands it out.  The page
+ * lives in the 1 MB persistent-RAM region the bootloader preserves
+ * across warm resets (ram_console uses its first 256 KB); that region
+ * is only reserved when CONFIG_ANDROID_RAM_CONSOLE pulls in
+ * persistent_ram, so reserve our page explicitly -- arm-at-boot (see
+ * wipe_main) writes the marker on every normal boot, and an allocated
+ * page must never be clobbered that way.
+ */
+void __init wipe_reserve_marker(void)
+{
+	memblock_reserve(KRUX_MARKER_PHYS, PAGE_SIZE);
+}
 #endif
 
 static int wipe_mode;
@@ -371,6 +385,19 @@ void __init wipe_main(void)
 		wipe_from_marker = 1;
 		wipe_mode = WIPE_MODE_ALL;
 		pr_crit("wipe: poweroff marker found, wiping this boot\n");
+	}
+	/*
+	 * Arm the marker on every normal boot (dead man's switch): any
+	 * later reset that does not pass through the poweroff syscall --
+	 * restart, panic, watchdog, power-button -- leaves the marker in
+	 * the reserved page, and the next kern-kernel boot wipes RAM at
+	 * mem_init() before userspace exists.  The clean poweroff path is
+	 * unchanged: POWER_OFF still converts to a wipe reboot in sys.c.
+	 * The wipe boot itself clears the marker in wipe_poweroff().
+	 */
+	if (!wipe_mode) {
+		krux_marker_write(KRUX_MARKER_MAGIC);
+		pr_crit("wipe: marker armed for this boot\n");
 	}
 #endif
 	if (!wipe_mode)
