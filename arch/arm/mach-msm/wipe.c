@@ -28,7 +28,8 @@
 #include <linux/irqflags.h>
 #include <linux/reboot.h>
 #include <linux/fs.h>
-#include <asm/uaccess.h>
+#include <linux/blkdev.h>
+#include <linux/completion.h>
 
 #include <asm/cacheflush.h>
 #include <asm/barrier.h>
@@ -472,31 +473,69 @@ void __init wipe_main(void)
  * `adb reboot recovery` loops forever when the recovery payload
  * plain-restarts on gate timeout (bare kern also clears it from
  * userspace; this covers the wipe boot, which never reaches it). */
+struct wipe_bcb_ctx {
+	struct completion comp;
+	int err;
+};
+
+static void wipe_bcb_end(struct bio *bio, int err)
+{
+	struct wipe_bcb_ctx *ctx = bio->bi_private;
+
+	ctx->err = err;
+	complete(&ctx->comp);
+}
+
 static void wipe_clear_bcb(void)
 {
-	static const char zeros[2048];
-	struct file *f;
-	loff_t pos = 0;
-	mm_segment_t fs;
-	ssize_t w;
+	static const dev_t misc_dev = MKDEV(179, 15); /* mmcblk0p15 */
+	struct block_device *bdev;
+	struct wipe_bcb_ctx ctx;
+	struct page *page;
+	struct bio *bio;
 
-	f = filp_open("/dev/mmcblk0p15", O_RDWR, 0);
-	if (IS_ERR(f)) {
+	bdev = blkdev_get_by_dev(misc_dev, FMODE_WRITE, NULL);
+	if (IS_ERR(bdev)) {
 		pr_crit("wipe: cannot open misc partition for BCB clear: %ld\n",
-			PTR_ERR(f));
+			PTR_ERR(bdev));
 		return;
 	}
-	fs = get_fs();
-	set_fs(KERNEL_DS);
-	w = vfs_write(f, zeros, sizeof(zeros), &pos);
-	set_fs(fs);
-	if (w == (ssize_t)sizeof(zeros)) {
-		vfs_fsync(f, 0);
-		pr_crit("wipe: cleared bootloader control block\n");
-	} else {
-		pr_crit("wipe: BCB clear write failed: %d\n", (int)w);
+	page = alloc_page(GFP_KERNEL);
+	if (!page) {
+		pr_crit("wipe: BCB clear: cannot allocate page\n");
+		blkdev_put(bdev, FMODE_WRITE);
+		return;
 	}
-	filp_close(f, 0);
+	memset(page_address(page), 0, PAGE_SIZE);
+	init_completion(&ctx.comp);
+	ctx.err = 0;
+	bio = bio_alloc(GFP_KERNEL, 1);
+	if (!bio) {
+		pr_crit("wipe: BCB clear: cannot allocate bio\n");
+		__free_page(page);
+		blkdev_put(bdev, FMODE_WRITE);
+		return;
+	}
+	bio->bi_bdev = bdev;
+	bio->bi_sector = 0;
+	bio->bi_private = &ctx;
+	bio->bi_end_io = wipe_bcb_end;
+	if (bio_add_page(bio, page, PAGE_SIZE, 0) != PAGE_SIZE) {
+		pr_crit("wipe: BCB clear: bio_add_page failed\n");
+		bio_put(bio);
+		__free_page(page);
+		blkdev_put(bdev, FMODE_WRITE);
+		return;
+	}
+	submit_bio(WRITE, bio);
+	wait_for_completion(&ctx.comp);
+	bio_put(bio);
+	__free_page(page);
+	blkdev_put(bdev, FMODE_WRITE);
+	if (ctx.err)
+		pr_crit("wipe: BCB clear write failed: %d\n", ctx.err);
+	else
+		pr_crit("wipe: cleared bootloader control block\n");
 }
 
 void wipe_poweroff(void)
