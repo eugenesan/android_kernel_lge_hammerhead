@@ -15,6 +15,8 @@
 
 #include <linux/init.h>
 #include <linux/kernel.h>
+#include <linux/kobject.h>
+#include <linux/sysfs.h>
 #include <linux/string.h>
 #include <linux/memblock.h>
 #include <linux/mm.h>
@@ -120,14 +122,49 @@ void krux_wipe_reboot(void)
  * lives in the 1 MB persistent-RAM region the bootloader preserves
  * across warm resets (ram_console uses its first 256 KB); that region
  * is only reserved when CONFIG_ANDROID_RAM_CONSOLE pulls in
- * persistent_ram, so reserve our page explicitly -- arm-at-boot (see
- * wipe_main) writes the marker on every normal boot, and an allocated
- * page must never be clobbered that way.
+ * persistent_ram, so reserve our page explicitly.
  */
 void __init wipe_reserve_marker(void)
 {
 	memblock_reserve(KRUX_MARKER_PHYS, PAGE_SIZE);
 }
+
+/* Arm the dead-man's switch: any reset after this point that does
+ * not pass through the poweroff syscall leaves the marker set, and
+ * the next kern-kernel boot wipes RAM at mem_init().  Called from
+ * userspace via /sys/kernel/wipe/arm when kern actually starts. */
+void wipe_arm(void)
+{
+	krux_marker_write(KRUX_MARKER_MAGIC);
+	pr_crit("wipe: marker armed (userspace)\n");
+}
+
+static ssize_t wipe_arm_store(struct kobject *kobj,
+			      struct kobj_attribute *attr,
+			      const char *buf, size_t count)
+{
+	if (count && buf[0] == '1')
+		wipe_arm();
+	return count;
+}
+
+static struct kobj_attribute wipe_arm_attr =
+	__ATTR(arm, 0220, NULL, wipe_arm_store);
+
+static int __init wipe_sysfs_init(void)
+{
+	struct kobject *kobj;
+	int rc;
+
+	kobj = kobject_create_and_add("wipe", kernel_kobj);
+	if (!kobj)
+		return -ENOMEM;
+	rc = sysfs_create_file(kobj, &wipe_arm_attr.attr);
+	if (rc)
+		kobject_put(kobj);
+	return rc;
+}
+device_initcall(wipe_sysfs_init);
 #endif
 
 static int wipe_mode;
@@ -368,12 +405,14 @@ static void __init wipe_force_power_off(void)
 {
 	pr_crit("wipe: forcing power off\n");
 
+	/* TLMM PS_HOLD first: on MSM8974 that is the register that
+	 * actually drops the hold line (the MPM2 base write alone
+	 * does not power off -- see restart.c __msm_power_off). */
+	__raw_writel(0, MSM_TLMM_BASE + 0x820);
 #ifdef CONFIG_MSM_RESTART_V2
 	/* Avoid an SPMI transaction when PS_HOLD is lowered. */
 	scm_call_atomic1(SCM_SVC_PWR, SCM_IO_DISABLE_PMIC_ARBITER, 0);
 	__raw_writel(0, MSM_MPM2_PSHOLD_BASE);
-#else
-	__raw_writel(0, MSM_TLMM_BASE + 0x820);
 #endif
 	mdelay(10000);
 }
@@ -387,18 +426,15 @@ void __init wipe_main(void)
 		pr_crit("wipe: poweroff marker found, wiping this boot\n");
 	}
 	/*
-	 * Arm the marker on every normal boot (dead man's switch): any
-	 * later reset that does not pass through the poweroff syscall --
-	 * restart, panic, watchdog, power-button -- leaves the marker in
-	 * the reserved page, and the next kern-kernel boot wipes RAM at
-	 * mem_init() before userspace exists.  The clean poweroff path is
-	 * unchanged: POWER_OFF still converts to a wipe reboot in sys.c.
+	 * Arming is NOT done here.  The marker is armed by userspace
+	 * only when kern actually starts (bare: after the Vol+ gate;
+	 * TWRP context: at kern binary start) via /sys/kernel/wipe/arm.
+	 * Arming on every kernel boot was wrong for bare boots: a boot
+	 * where nobody holds Vol+ still armed the marker, timed out
+	 * to Android, and the next recovery boot wiped unexpectedly.
+	 * The clean poweroff path arms via sys.c's POWER_OFF intercept.
 	 * The wipe boot itself clears the marker in wipe_poweroff().
 	 */
-	if (!wipe_mode) {
-		krux_marker_write(KRUX_MARKER_MAGIC);
-		pr_crit("wipe: marker armed for this boot\n");
-	}
 #endif
 	if (!wipe_mode)
 		return;

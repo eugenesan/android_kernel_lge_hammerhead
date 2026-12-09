@@ -179,12 +179,23 @@ static void __msm_power_off(int lower_pshold)
 	set_dload_mode(0);
 #endif
 	pm8xxx_reset_pwr_off(0);
-	qpnp_pon_system_pwr_off(PON_POWER_OFF_SHUTDOWN);
+	{
+		int rc = qpnp_pon_system_pwr_off(PON_POWER_OFF_SHUTDOWN);
+		if (rc)
+			pr_err("PON power-off config failed: %d\n", rc);
+	}
 
 	if (lower_pshold) {
-		if (!use_restart_v2()) {
-			__raw_writel(0, PSHOLD_CTL_SU);
-		} else {
+		/*
+		 * On MSM8974 the TLMM PS_HOLD (PSHOLD_CTL_SU) is the
+		 * register that actually drops the hold line; the
+		 * restart-v2 path's MPM2 base write alone does not
+		 * power off (observed: wipe boot -> "Powering off the
+		 * SoC" -> watchdog reset loop).  Write TLMM first,
+		 * then the MPM2 base for restart-v2 chipsets.
+		 */
+		__raw_writel(0, PSHOLD_CTL_SU);
+		if (use_restart_v2()) {
 			halt_spmi_pmic_arbiter();
 			__raw_writel(0, MSM_MPM2_PSHOLD_BASE);
 		}
